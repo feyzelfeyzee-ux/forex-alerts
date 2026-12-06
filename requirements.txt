@@ -1,1 +1,6 @@
-
+anthropic
+feedparser
+requests
+python-dotenv
+yfinance
+pandas
