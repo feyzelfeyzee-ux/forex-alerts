@@ -27,6 +27,9 @@ ANALYZER = os.getenv("ANALYZER", "claude")  # claude | gemini (gemini has a free
 MODEL = os.getenv("CLAUDE_MODEL", "claude-sonnet-5-5")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 RUN_ONCE = os.getenv("RUN_ONCE") == "1"  # one cycle then exit (for GitHub Actions)
+TEST_MODE = os.getenv("TEST_MODE") == "1"  # manual run: ignore filters, send diagnostic
+STATS = {"feeds_ok": 0, "feeds_failed": [], "items": 0, "new": 0, "keyword": 0, "analyzed": 0,
+         "irrelevant": 0, "low_urgency": 0, "alerts": 0, "errors": []}
 TZ = ZoneInfo(os.getenv("DISPLAY_TZ", "Asia/Dubai"))
 POLL_SECONDS = int(os.getenv("POLL_SECONDS", "300"))
 MIN_URGENCY = int(os.getenv("MIN_URGENCY", "3"))  # 1-5, alert if >= this
@@ -108,18 +111,25 @@ def send(text):
 
 def analyze(text):
     if ANALYZER == "gemini":
-        r = requests.post(
-            f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
-            headers={"x-goog-api-key": os.environ["GEMINI_API_KEY"]},
-            json={
-                "systemInstruction": {"parts": [{"text": SYSTEM}]},
-                "contents": [{"parts": [{"text": text}]}],
-                "generationConfig": {"responseMimeType": "application/json"},
-            },
-            timeout=60,
-        )
-        r.raise_for_status()
-        raw = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+        raw = None
+        for model in dict.fromkeys([GEMINI_MODEL, "gemini-flash-latest", "gemini-2.0-flash"]):
+            r = requests.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                headers={"x-goog-api-key": os.environ["GEMINI_API_KEY"]},
+                json={
+                    "systemInstruction": {"parts": [{"text": SYSTEM}]},
+                    "contents": [{"parts": [{"text": text}]}],
+                    "generationConfig": {"responseMimeType": "application/json"},
+                },
+                timeout=60,
+            )
+            if r.status_code == 404:  # model name retired/unknown: try the next one
+                continue
+            r.raise_for_status()
+            raw = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+            break
+        if raw is None:
+            raise RuntimeError("no Gemini model name worked (all returned 404)")
     else:
         msg = claude.messages.create(
             model=MODEL,
@@ -171,36 +181,54 @@ def format_alert(head, source, when, result, link="", kind=None):
 
 
 def check_news(state, bootstrap):
-    budget = MAX_PER_CYCLE
+    budget = 4 if TEST_MODE else MAX_PER_CYCLE
     for url in FEEDS:
         try:
             feed = feedparser.parse(url)
         except Exception as e:
             log.warning("feed failed %s: %s", url, e)
+            STATS["feeds_failed"].append(url.split("/")[2])
             continue
+        if feed.entries:
+            STATS["feeds_ok"] += 1
+        else:
+            STATS["feeds_failed"].append(url.split("/")[2])
         for e in feed.entries[:30]:
             key = sha1((e.get("link") or e.get("title", "")).encode()).hexdigest()
-            if key in state["seen"]:
+            STATS["items"] += 1
+            if key in state["seen"] and not TEST_MODE:
                 continue
-            state["seen"].append(key)
+            STATS["new"] += 1
+            if key not in state["seen"]:
+                state["seen"].append(key)
             if bootstrap:
                 continue  # first run: just record, don't flood
             title, summ = e.get("title", ""), re.sub("<[^>]+>", "", e.get("summary", ""))
             if not KEYWORDS.search(f"{title} {summ}"):
                 continue
+            STATS["keyword"] += 1
             if budget <= 0:
-                state["seen"].remove(key)  # retry next cycle
+                if not TEST_MODE:
+                    state["seen"].remove(key)  # retry next cycle
                 continue
             budget -= 1
+            STATS["analyzed"] += 1
             try:
                 res = analyze(f"NEWS HEADLINE: {title}\nDETAILS: {summ[:800]}")
             except Exception as ex:
                 log.warning("analysis failed: %s", ex)
+                STATS["errors"].append(str(ex)[:200])
                 continue
-            if res.get("relevant") and res.get("urgency", 0) >= MIN_URGENCY:
+            if not res.get("relevant"):
+                STATS["irrelevant"] += 1
+            elif res.get("urgency", 0) < MIN_URGENCY:
+                STATS["low_urgency"] += 1
+            if TEST_MODE or (res.get("relevant") and res.get("urgency", 0) >= MIN_URGENCY):
                 src = feed.feed.get("title", url)
-                send(format_alert(title, src, datetime.now(TZ), res, e.get("link", ""),
+                head = f"🧪 TEST — {title}" if TEST_MODE else title
+                send(format_alert(head, src, datetime.now(TZ), res, e.get("link", ""),
                                   kind=event_kind(f"{title} {summ}")))
+                STATS["alerts"] += 1
 
 
 def check_calendar(state):
@@ -233,14 +261,32 @@ def check_calendar(state):
         send(format_alert(head, "Economic calendar", when.astimezone(TZ), res,
                           kind=event_kind(ev["title"]))
              + f"\nForecast: {ev.get('forecast') or 'n/a'} | Previous: {ev.get('previous') or 'n/a'}")
+        STATS["alerts"] += 1
+
+
+def report():
+    log.info("SUMMARY %s", STATS)
+    if not TEST_MODE:
+        return
+    s = STATS
+    failed = f" (no data: {', '.join(s['feeds_failed'])})" if s["feeds_failed"] else ""
+    err = (f"❌ Analysis errors ({len(s['errors'])}): {s['errors'][0]}" if s["errors"]
+           else "✅ No analysis errors")
+    send(f"🧪 Diagnostic\nFeeds with data: {s['feeds_ok']}/{len(FEEDS)}{failed}\n"
+         f"Items seen: {s['items']} · keyword matches: {s['keyword']} · analyzed: {s['analyzed']}\n"
+         f"Irrelevant: {s['irrelevant']} · low urgency: {s['low_urgency']} · alerts sent: {s['alerts']}\n"
+         f"Analyzer: {ANALYZER}\n{err}")
 
 
 def main():
     state, bootstrap = load_state()
     if RUN_ONCE:
+        if TEST_MODE:
+            bootstrap = False
         check_news(state, bootstrap)
         check_calendar(state)
         save_state(state)
+        report()
         return
     send("✅ Forex alert bot started.")
     while True:
